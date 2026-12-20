@@ -21,6 +21,7 @@ use enumflags2::BitFlags;
 use iced::Application as IcedApplication;
 #[cfg(wayland_platform)]
 use iced::event::wayland;
+use iced::time::Instant;
 use iced::{Task, theme, window};
 use iced_futures::event::listen_with;
 #[cfg(feature = "winit")]
@@ -123,7 +124,8 @@ where
         }
         let id = core.main_window_id().unwrap_or(window::Id::RESERVED);
 
-        let (model, command) = T::init(core, flags);
+        let (mut model, command) = T::init(core, flags);
+        model.core_mut().reset_animations();
         let existing_theme = THEME.lock().unwrap();
         let blur = existing_theme.transparent;
         drop(existing_theme);
@@ -159,7 +161,7 @@ where
         #[cfg(feature = "surface-message")]
         match _surface_message {
             #[cfg(wayland_platform)]
-            crate::surface::Action::AppSubsurface(settings, live_settings, view) => {
+            crate::surface::Action::AppSubsurface(settings, _live_settings, view) => {
                 let Some(settings) = std::sync::Arc::try_unwrap(settings)
                     .ok()
                     .and_then(|s| s.downcast::<Box<dyn Fn(&mut T) -> iced_runtime::platform_specific::wayland::subsurface::SctkSubsurfaceSettings + Send + Sync>>().ok()) else {
@@ -186,7 +188,7 @@ where
                 self.get_subsurface(settings, view.map(|v| *v))
             }
             #[cfg(wayland_platform)]
-            crate::surface::Action::Subsurface(settings, live_settings, view) => {
+            crate::surface::Action::Subsurface(settings, _live_settings, view) => {
                 let Some(settings) = std::sync::Arc::try_unwrap(settings)
                     .ok()
                     .and_then(|s| s.downcast::<Box<dyn Fn() -> iced_runtime::platform_specific::wayland::subsurface::SctkSubsurfaceSettings + Send + Sync>>().ok()) else {
@@ -486,6 +488,8 @@ where
                 }
                 Task::none()
             }
+            // Off wayland every arm above is compiled out, so this keeps the match valid.
+            #[cfg(not(wayland_platform))]
             _ => iced::Task::none(),
         }
 
@@ -502,7 +506,7 @@ where
             crate::Action::Cosmic(message) => self.cosmic_update(message),
             crate::Action::Surface(action) => self.surface_update(action),
             crate::Action::None => iced::Task::none(),
-            #[cfg(feature = "single-instance")]
+            #[cfg(all(feature = "single-instance", free_unix))]
             crate::Action::DbusActivation(message) => {
                 let mut task = self.app.dbus_activation(message);
 
@@ -554,7 +558,7 @@ where
         f64::from(self.app.core().scale_factor())
     }
 
-    pub fn style(&self, theme: &Theme) -> theme::Style {
+    pub fn style(&self, _theme: &Theme) -> theme::Style {
         if let Some(style) = self.app.style() {
             style
         } else {
@@ -604,7 +608,10 @@ where
                         ) => {
                             return Some(Action::SuggestedBounds(b));
                         }
-                        #[cfg(wayland_platform)]
+                        #[cfg(feature = "applet")]
+                        wayland::Event::PanelApplet(event) => {
+                            return Some(Action::AppletSettings(event));
+                        }
                         wayland::Event::Window(iced::event::wayland::WindowEvent::WindowState(
                             s,
                         )) => {
@@ -633,11 +640,11 @@ where
                         .into_iter()
                         .filter(cosmic_config::Error::is_err)
                     {
-                        if let cosmic_config::Error::GetKey(_, err) = &why {
-                            if err.kind() == std::io::ErrorKind::NotFound {
-                                // No system default config installed; don't error
-                                continue;
-                            }
+                        if let cosmic_config::Error::GetKey(_, err) = &why
+                            && err.kind() == std::io::ErrorKind::NotFound
+                        {
+                            // No system default config installed; don't error
+                            continue;
                         }
                         tracing::error!(?why, "cosmic toolkit config update error");
                     }
@@ -704,7 +711,16 @@ where
             );
         }
 
-        #[cfg(feature = "single-instance")]
+        // Rebuild the view on each frame while a panel is sliding, so all
+        // animated layout values are sampled from the same point in time.
+        if self.app.core().animations_active() {
+            #[cfg(wayland_platform)]
+            subscriptions.push(window::wayland_frames().map(|_| crate::Action::None));
+            #[cfg(not(wayland_platform))]
+            subscriptions.push(window::frames().map(|_| crate::Action::None));
+        }
+
+        #[cfg(all(feature = "single-instance", free_unix))]
         if self.app.core().single_instance {
             subscriptions.push(crate::dbus_activation::subscription::<T>());
         }
@@ -786,8 +802,8 @@ impl<T: Application> Cosmic<T> {
     #[allow(clippy::too_many_lines)]
     fn cosmic_update(&mut self, message: Action) -> iced::Task<crate::Action<T::Message>> {
         match message {
+            #[cfg(not(wayland_platform))]
             Action::WindowMaximized(id, maximized) => {
-                #[cfg(not(wayland_platform))]
                 if self
                     .app
                     .core()
@@ -904,12 +920,8 @@ impl<T: Application> Cosmic<T> {
                 self.app.core_mut().nav_bar_toggle();
             }
 
-            Action::ToggleNavBarCondensed => {
-                self.app.core_mut().nav_bar_toggle_condensed();
-            }
-
             Action::AppThemeChange(mut theme) => {
-                if let ThemeType::System { theme: _, .. } = theme.theme_type {
+                if let ThemeType::System { .. } = theme.theme_type {
                     self.app.core_mut().theme_sub_counter += 1;
 
                     let portal_accent = self.app.core().portal_accent;
@@ -1012,7 +1024,8 @@ impl<T: Application> Cosmic<T> {
                                 .core()
                                 .main_window_id()
                                 .unwrap_or(window::Id::RESERVED);
-                            let mut cmds = vec![corner_radius(main_window_id, cur_rad).discard()];
+                            let mut cmds =
+                                vec![cmd, corner_radius(main_window_id, cur_rad).discard()];
                             // Update radius for each tracked view with the window surface type
                             for (id, (_, surface_type, live_settings, _)) in &self.surface_views {
                                 let overriden = live_settings(&self.app);
@@ -1137,8 +1150,7 @@ impl<T: Application> Cosmic<T> {
                                     .core()
                                     .main_window_id()
                                     .unwrap_or(window::Id::RESERVED);
-                                let mut cmds =
-                                    vec![corner_radius(main_window_id, cur_rad).discard()];
+                                cmds.push(corner_radius(main_window_id, cur_rad).discard());
                                 // Update radius for each tracked view with the window surface type
                                 for (id, (_, surface_type, live_settings, _)) in &self.surface_views
                                 {
@@ -1247,7 +1259,7 @@ impl<T: Application> Cosmic<T> {
                 }
             }
 
-            #[cfg(feature = "single-instance")]
+            #[cfg(all(feature = "single-instance", free_unix))]
             Action::DbusConnection(conn) => {
                 return self.app.dbus_connection(conn);
             }
@@ -1294,7 +1306,7 @@ impl<T: Application> Cosmic<T> {
                         let mut cosmic_theme = THEME.lock().unwrap();
 
                         // Only apply update if the theme is set to load a system theme
-                        if let ThemeType::System { theme: _, .. } = cosmic_theme.theme_type {
+                        if let ThemeType::System { .. } = cosmic_theme.theme_type {
                             let mut cmds = Vec::with_capacity(1);
                             #[cfg(wayland_platform)]
                             {
@@ -1362,13 +1374,6 @@ impl<T: Application> Cosmic<T> {
             }
 
             Action::ToolkitConfig(config) => {
-                // Change the icon theme if not defined by the application.
-                if !self.app.core().icon_theme_override
-                    && crate::icon_theme::default() != config.icon_theme
-                {
-                    crate::icon_theme::set_default(config.icon_theme.clone());
-                }
-
                 *crate::config::COSMIC_TK.write().unwrap() = config;
             }
 
@@ -1417,12 +1422,34 @@ impl<T: Application> Cosmic<T> {
                 let core = self.app.core_mut();
                 core.applet.suggested_bounds = b;
             }
+            #[cfg(all(feature = "applet", wayland_platform))]
+            Action::AppletSettings(settings) => {
+                let prev_background = self.app.core().applet.background.clone();
+
+                if self
+                    .app
+                    .core_mut()
+                    .applet
+                    .apply_panel_applet_settings(&settings)
+                {
+                    if self.app.core().applet.background != prev_background
+                        && let Some(theme) = self.app.core().applet.theme()
+                    {
+                        THEME.lock().unwrap().set_theme(theme.theme_type.clone());
+                    }
+
+                    return self.app.on_applet_settings().chain(crate::task::message(
+                        // force a redraw changes
+                        crate::Action::Surface(crate::surface::Action::Ignore),
+                    ));
+                }
+            }
             Action::Opened(id) => {
                 #[cfg(wayland_platform)]
                 {
                     use iced_winit::platform_specific::commands::corner_radius::corner_radius;
 
-                    let mut theme = THEME.lock().unwrap();
+                    let theme = THEME.lock().unwrap();
 
                     // TODO do we need per window sharp corners?
                     let rounded = (!self.app.core().window.sharp_corners
@@ -1492,6 +1519,7 @@ impl<T: Application> Cosmic<T> {
                         iced_runtime::window::run_with_handle(id, init_windowing_system),
                     ]);
                 }
+                #[cfg(not(wayland_platform))]
                 return iced_runtime::window::run_with_handle(id, init_windowing_system);
             }
             #[cfg(wayland_platform)]
@@ -1560,7 +1588,7 @@ impl<App: Application> Cosmic<App> {
         let id = id_wrapper.inner();
 
         let mut cmds = Vec::with_capacity(2);
-        let t = THEME.try_lock().unwrap();
+        let t = THEME.lock().unwrap();
 
         if let Some(blur) = live_settings.blur {
             let blur_cmd = if blur {

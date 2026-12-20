@@ -1,14 +1,14 @@
 //! Distribute content horizontally.
 use crate::iced;
 use iced::core::alignment::{self, Alignment};
-use iced::core::event::{self, Event};
+use iced::core::event::Event;
 use iced::core::layout::{self, Layout};
 use iced::core::widget::{Operation, Tree};
 use iced::core::{
     Clipboard, Element, Length, Padding, Pixels, Rectangle, Shell, Size, Vector, Widget, mouse,
     overlay, renderer, widget,
 };
-use iced::touch;
+use iced_widget::Id;
 
 /// A container that distributes its contents horizontally.
 ///
@@ -35,6 +35,7 @@ use iced::touch;
 #[allow(missing_debug_implementations)]
 #[must_use]
 pub struct Row<'a, Message, Theme = iced::Theme, Renderer = iced::Renderer> {
+    id: Id,
     spacing: f32,
     padding: Padding,
     width: Length,
@@ -76,6 +77,7 @@ where
     /// call [`Row::width`] or [`Row::height`] accordingly.
     pub fn from_vec(children: Vec<Element<'a, Message, Theme, Renderer>>) -> Self {
         Self {
+            id: Id::unique(),
             spacing: 0.0,
             padding: Padding::ZERO,
             width: Length::Shrink,
@@ -99,6 +101,12 @@ where
     /// Sets the [`Padding`] of the [`Row`].
     pub fn padding<P: Into<Padding>>(mut self, padding: P) -> Self {
         self.padding = padding.into();
+        self
+    }
+
+    /// Sets the [`Id`] of the [`Row`].
+    pub fn id(mut self, id: Id) -> Self {
+        self.id = id;
         self
     }
 
@@ -284,23 +292,23 @@ where
                             viewport,
                         );
                     }
-                } else if let Event::Touch(t) = &event {
-                    if !matches!(
+                } else if let Event::Touch(t) = &event
+                    && !matches!(
                         t,
                         iced::core::touch::Event::FingerLifted { .. }
                             | iced::core::touch::Event::FingerLost { .. }
-                    ) {
-                        return self.children[hovered].as_widget_mut().update(
-                            &mut tree.children[hovered],
-                            event,
-                            child_layout.with_virtual_offset(layout.virtual_offset()),
-                            cursor,
-                            renderer,
-                            clipboard,
-                            shell,
-                            viewport,
-                        );
-                    }
+                    )
+                {
+                    return self.children[hovered].as_widget_mut().update(
+                        &mut tree.children[hovered],
+                        event,
+                        child_layout.with_virtual_offset(layout.virtual_offset()),
+                        cursor,
+                        renderer,
+                        clipboard,
+                        shell,
+                        viewport,
+                    );
                 }
             } else {
                 my_state.hovered = None;
@@ -328,7 +336,7 @@ where
                 my_state.hovered = Some(i);
                 return child.as_widget_mut().update(
                     state,
-                    &event,
+                    event,
                     c_layout.with_virtual_offset(layout.virtual_offset()),
                     cursor_virtual,
                     renderer,
@@ -342,7 +350,7 @@ where
 
             child.as_widget_mut().update(
                 state,
-                &event,
+                event,
                 c_layout.with_virtual_offset(layout.virtual_offset()),
                 cursor_virtual,
                 renderer,
@@ -438,6 +446,14 @@ where
             viewport,
             translation,
         )
+    }
+
+    fn id(&self) -> Option<Id> {
+        Some(self.id.clone())
+    }
+
+    fn set_id(&mut self, id: Id) {
+        self.id = id;
     }
 
     #[cfg(feature = "a11y")]

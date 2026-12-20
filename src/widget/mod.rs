@@ -120,8 +120,6 @@ pub mod calendar;
 pub use calendar::{Calendar, calendar};
 
 pub mod card;
-#[doc(inline)]
-pub use card::*;
 
 pub mod color_picker;
 #[doc(inline)]
@@ -137,7 +135,7 @@ pub use cards::cards;
 
 pub mod context_drawer;
 #[doc(inline)]
-pub use context_drawer::{ContextDrawer, context_drawer};
+pub use context_drawer::{ContextDrawer, context_drawer, context_drawer_disabled};
 
 pub mod layer_container;
 #[doc(inline)]
@@ -255,6 +253,9 @@ pub mod nav_bar_toggle;
 #[doc(inline)]
 pub use nav_bar_toggle::{NavBarToggle, nav_bar_toggle};
 
+pub(crate) mod slide;
+pub(crate) use slide::Slide;
+
 pub mod popover;
 #[doc(inline)]
 pub use popover::{Popover, popover};
@@ -275,8 +276,8 @@ pub mod rectangle_tracker;
 pub use rectangle_tracker::{RectangleTracker, rectangle_tracking_container};
 
 pub mod scrollable;
-#[doc(inline)]
-pub use scrollable::scrollable;
+pub use scrollable::vertical as scrollable;
+
 pub mod segmented_button;
 pub mod segmented_control;
 
@@ -362,4 +363,4 @@ pub use iced::widget::markdown;
 pub mod about;
 #[cfg(feature = "about")]
 #[doc(inline)]
-pub use about::about;
+pub use about::{About, about};

@@ -5,9 +5,6 @@ use crate::app::{BootData, BootDataInner, cosmic, iced_settings};
 use crate::cctk::sctk;
 use crate::theme::{self, Button, THEME, system_dark, system_light};
 use crate::widget::autosize::{self, Autosize, autosize};
-use crate::widget::column::Column;
-use crate::widget::row::Row;
-use crate::widget::space::{horizontal, vertical};
 use crate::widget::{self, layer_container};
 use crate::{Application, Element, Renderer};
 
@@ -22,6 +19,7 @@ use iced_widget::Text;
 use sctk::reexports::protocols::xdg::shell::client::xdg_positioner::{Anchor, Gravity};
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::fmt;
 use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::sync::LazyLock;
@@ -66,12 +64,12 @@ pub enum PanelType {
     Other(String),
 }
 
-impl ToString for PanelType {
-    fn to_string(&self) -> String {
+impl fmt::Display for PanelType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Panel => "Panel".to_string(),
-            Self::Dock => "Dock".to_string(),
-            Self::Other(other) => other.clone(),
+            Self::Panel => write!(f, "Panel"),
+            Self::Dock => write!(f, "Dock"),
+            Self::Other(other) => write!(f, "{}", other),
         }
     }
 }
@@ -192,7 +190,6 @@ impl Context {
             .size_limits(Limits::NONE.min_height(height).min_width(width))
             .resizable(None)
             .default_text_size(14.0)
-            .default_font(crate::font::default())
             .transparent(true);
         if let Some(theme) = self.theme() {
             settings = settings.theme(theme);
@@ -210,15 +207,8 @@ impl Context {
         &self,
         icon: widget::icon::Handle,
     ) -> crate::widget::Button<'a, Message> {
-        //let suggested = self.suggested_size(icon.symbolic);
-        let suggested = self.suggested_size(false);
-        let (applet_padding_major_axis, applet_padding_minor_axis) = self.suggested_padding(true);
-        let (horizontal_padding, vertical_padding) = if self.is_horizontal() {
-            (applet_padding_major_axis, applet_padding_minor_axis)
-        } else {
-            (applet_padding_minor_axis, applet_padding_major_axis)
-        };
         let symbolic = icon.symbolic;
+        let suggested = self.suggested_size(symbolic);
         let icon = widget::icon(icon)
             .class(if symbolic {
                 theme::Svg::Custom(Rc::new(|theme| iced_widget::svg::Style {
@@ -229,6 +219,7 @@ impl Context {
             })
             .width(Length::Fixed(suggested.0 as f32))
             .height(Length::Fixed(suggested.1 as f32));
+
         self.button_from_element(icon, symbolic)
     }
 
@@ -238,7 +229,8 @@ impl Context {
         use_symbolic_size: bool,
     ) -> crate::widget::Button<'a, Message> {
         let suggested = self.suggested_size(use_symbolic_size);
-        let (applet_padding_major_axis, applet_padding_minor_axis) = self.suggested_padding(true);
+        let (applet_padding_major_axis, applet_padding_minor_axis) =
+            self.suggested_padding(use_symbolic_size);
         let (horizontal_padding, vertical_padding) = if self.is_horizontal() {
             (applet_padding_major_axis, applet_padding_minor_axis)
         } else {
@@ -273,7 +265,7 @@ impl Context {
             )
             .center_y(Length::Fixed(f32::from(suggested.1 + 2 * vertical_padding))),
         )
-        .on_press_down(message)
+        .on_press(message)
         .padding([0, horizontal_padding])
         .class(crate::theme::Button::AppletIcon)
     }
@@ -373,7 +365,7 @@ impl Context {
                 Container::<Message, _, Renderer>::new(content).style(|theme| {
                     let cosmic = theme.cosmic();
                     let corners = cosmic.corner_radii;
-                    let mut bg = cosmic.background(theme.transparent).base;
+                    let bg = cosmic.background(theme.transparent).base;
                     iced_widget::container::Style {
                         text_color: Some(cosmic.background(theme.transparent).on.into()),
                         background: Some(Color::from(bg).into()),
@@ -461,10 +453,10 @@ impl Context {
         &self,
         content: impl Into<Element<'a, Message>>,
     ) -> Autosize<'a, Message, crate::Theme, crate::Renderer> {
-        let force_configured = matches!(&self.panel_type, PanelType::Other(n) if n.is_empty());
+        let _force_configured = matches!(&self.panel_type, PanelType::Other(n) if n.is_empty());
         let w = autosize(content, AUTOSIZE_MAIN_ID.clone());
         let mut limits = Limits::NONE;
-        let suggested_window_size = self.suggested_window_size();
+        let _suggested_window_size = self.suggested_window_size();
 
         if let Some(width) = self
             .suggested_bounds
@@ -529,6 +521,63 @@ impl Context {
     }
 }
 
+#[cfg(wayland_platform)]
+impl Context {
+    pub(crate) fn apply_panel_applet_settings(
+        &mut self,
+        settings: &iced::event::wayland::PanelAppletSettings,
+    ) -> bool {
+        use iced::event::wayland::{
+            AppletSize as IcedAppletSize, PanelAnchor as IcedPanelAnchor,
+            PanelBackground as IcedPanelBackground,
+        };
+
+        let panel_type = PanelType::from(settings.panel_name.clone());
+        let anchor = match settings.anchor {
+            IcedPanelAnchor::Left => PanelAnchor::Left,
+            IcedPanelAnchor::Right => PanelAnchor::Right,
+            IcedPanelAnchor::Top => PanelAnchor::Top,
+            IcedPanelAnchor::Bottom => PanelAnchor::Bottom,
+        };
+        let size = Size::PanelSize(match settings.applet_size {
+            IcedAppletSize::ExtraSmall => PanelSize::XS,
+            IcedAppletSize::Small => PanelSize::S,
+            IcedAppletSize::Medium => PanelSize::M,
+            IcedAppletSize::Large => PanelSize::L,
+            IcedAppletSize::ExtraLarge => PanelSize::XL,
+            IcedAppletSize::Custom(size) => PanelSize::Custom(size),
+        });
+        let background = match settings.background {
+            IcedPanelBackground::ThemeDefault => CosmicPanelBackground::ThemeDefault,
+            IcedPanelBackground::Dark => CosmicPanelBackground::Dark,
+            IcedPanelBackground::Light => CosmicPanelBackground::Light,
+            IcedPanelBackground::Color([red, green, blue]) => {
+                CosmicPanelBackground::Color([red, green, blue])
+            }
+        };
+
+        let changed = self.panel_type != panel_type
+            || self.output_name != settings.output
+            || self.anchor != anchor
+            || self.size != size
+            || self.spacing != settings.spacing
+            || self.background != background
+            || (self.padding_overlap - settings.padding_overlap).abs() > 1.;
+
+        if changed {
+            self.panel_type = panel_type;
+            self.output_name.clone_from(&settings.output);
+            self.anchor = anchor;
+            self.size = size;
+            self.spacing = settings.spacing;
+            self.background = background;
+            self.padding_overlap = settings.padding_overlap;
+        }
+
+        changed
+    }
+}
+
 /// Launch the application with the given settings.
 ///
 /// # Errors
@@ -554,15 +603,6 @@ pub fn run<App: Application>(flags: App::Flags) -> iced::Result {
         crate::malloc::limit_mmap_threshold(threshold);
     }
 
-    if let Some(icon_theme) = settings.default_icon_theme.as_ref() {
-        crate::icon_theme::set_default(icon_theme.clone());
-    }
-
-    THEME
-        .lock()
-        .unwrap()
-        .set_theme(settings.theme.theme_type.clone());
-
     let (iced_settings, (mut core, flags), mut window_settings) =
         iced_settings::<App>(settings, flags);
     core.window.show_headerbar = false;
@@ -585,7 +625,7 @@ pub fn run<App: Application>(flags: App::Flags) -> iced::Result {
         // window_settings = window_settings.clone();
         core.main_window = Some(iced_core::window::Id::RESERVED);
     }
-    let mut app = iced::daemon(
+    let app = iced::daemon(
         BootData(Rc::new(RefCell::new(Some(BootDataInner::<App> {
             flags,
             core,

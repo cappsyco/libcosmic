@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use crate::config::CosmicTk;
+use crate::keyboard_nav;
 use crate::theme::Theme;
 use crate::widget::nav_bar;
-use crate::{keyboard_nav, surface};
 #[cfg(wayland_platform)]
 use cctk::sctk::reexports::csd_frame::{WindowManagerCapabilities, WindowState};
 use cosmic_theme::ThemeMode;
@@ -20,7 +20,7 @@ pub enum Action {
     Close,
     /// Closes or shows the context drawer.
     ContextDrawer(bool),
-    #[cfg(feature = "single-instance")]
+    #[cfg(all(feature = "single-instance", free_unix))]
     DbusConnection(zbus::Connection),
     /// Requests to drag the window.
     Drag,
@@ -45,6 +45,9 @@ pub enum Action {
     /// Tracks updates to window suggested size.
     #[cfg(feature = "applet")]
     SuggestedBounds(Option<iced::Size>),
+    /// Settings of the panel this applet is embedded in changed.
+    #[cfg(all(feature = "applet", wayland_platform))]
+    AppletSettings(iced::event::wayland::PanelAppletSettings),
     /// Notifies that a surface was closed.
     /// Any data relating to the surface should be cleaned up.
     SurfaceClosed(iced::window::Id),
@@ -54,8 +57,6 @@ pub enum Action {
     SystemThemeModeChange(Vec<&'static str>, ThemeMode),
     /// Toggles visibility of the nav bar.
     ToggleNavBar,
-    /// Toggles the condensed status of the nav bar.
-    ToggleNavBarCondensed,
     /// Toolkit configuration update
     ToolkitConfig(CosmicTk),
     /// Window focus lost

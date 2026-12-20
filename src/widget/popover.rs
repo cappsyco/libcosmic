@@ -4,7 +4,7 @@
 //! A container which displays an overlay when a popup widget is attached.
 
 use iced::widget;
-use iced_core::event::{self, Event};
+use iced_core::event::Event;
 use iced_core::widget::{Operation, Tree};
 use iced_core::{
     Clipboard, Element, Layout, Length, Point, Rectangle, Shell, Size, Vector, Widget, layout,
@@ -161,15 +161,15 @@ where
                     shell.capture_event();
                     return;
                 }
-            } else if let Some(on_close) = self.on_close.as_ref() {
-                if matches!(
+            } else if let Some(on_close) = self.on_close.as_ref()
+                && matches!(
                     event,
                     Event::Mouse(mouse::Event::ButtonPressed(_))
                         | Event::Touch(touch::Event::FingerPressed { .. })
-                ) && !cursor_position.is_over(layout.bounds())
-                {
-                    shell.publish(on_close.clone());
-                }
+                )
+                && !cursor_position.is_over(layout.bounds())
+            {
+                shell.publish(on_close.clone());
             }
         }
 
@@ -443,7 +443,19 @@ where
             clipboard,
             shell,
             &layout.bounds(),
-        )
+        );
+
+        // A press on the popup's own background must not fall through to the
+        // widgets under it, where the popover would read it as a press outside
+        // and close.
+        if matches!(
+            event,
+            Event::Mouse(mouse::Event::ButtonPressed(_))
+                | Event::Touch(touch::Event::FingerPressed { .. })
+        ) && cursor_position.is_over(layout.bounds())
+        {
+            shell.capture_event();
+        }
     }
 
     fn mouse_interaction(
@@ -456,13 +468,18 @@ where
             return mouse::Interaction::None;
         }
 
-        self.content.as_widget().mouse_interaction(
+        let interaction = self.content.as_widget().mouse_interaction(
             self.tree,
             layout,
             cursor_position,
             &layout.bounds(),
             renderer,
-        )
+        );
+        if interaction == mouse::Interaction::None && cursor_position.is_over(layout.bounds()) {
+            mouse::Interaction::Idle
+        } else {
+            interaction
+        }
     }
 
     fn draw(

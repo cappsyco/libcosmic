@@ -122,7 +122,7 @@ x11 = ["iced/x11", "iced_winit/x11"]
 apply = "0.3.0"
 async-fs = { version = "2.2", optional = true }
 auto_enums = "0.8.10"
-jiff = "0.2"
+jiff = "1.0"
 cosmic-config = { path = "cosmic-config" }
 cosmic-launch = { workspace = true, optional = true }
 cosmic-settings-config = { workspace = true, optional = true }
@@ -149,7 +149,7 @@ libc = { version = "0.2.191", optional = true }
 log = "0.4"
 mime = { version = "0.3.17", optional = true }
 palette.workspace = true
-rfd = { version = "0.17", default-features = false, features = [
+rfd = { version = "0.18", default-features = false, features = [
     "xdg-portal",
 ], optional = true }
 rustix = { version = "1.1", features = ["pipe", "process"], optional = true }
@@ -170,11 +170,11 @@ roxmltree = "0.21"
 
 # Enable DBus feature on Linux targets
 [target.'cfg(all(unix, not(any(target_os = "redox", target_family = "wasm", target_os = "android", target_vendor = "apple"))))'.dependencies]
-cctk = { git = "https://github.com/pop-os/cosmic-protocols", package = "cosmic-client-toolkit", rev = "c0cff4d", optional = true }
+cctk = { git = "https://github.com/pop-os/cosmic-protocols", package = "cosmic-client-toolkit", optional = true }
 cosmic-config = { path = "cosmic-config", features = ["dbus"] }
 cosmic-settings-daemon-zbus = { git = "https://github.com/pop-os/dbus-settings-bindings" }
 zbus.workspace = true
-ashpd = { version = "0.13", default-features = false, optional = true }
+ashpd = { version = "0.14", default-features = false, optional = true }
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 freedesktop-icons = { package = "cosmic-freedesktop-icons", git = "https://github.com/pop-os/freedesktop-icons" }

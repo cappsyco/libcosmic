@@ -16,7 +16,7 @@ use crate::widget::segmented_button::Entity;
 use crate::widget::{container, slider};
 use derive_setters::Setters;
 use iced::Task;
-use iced_core::event::{self, Event};
+use iced_core::event::Event;
 use iced_core::gradient::{ColorStop, Linear};
 use iced_core::renderer::Quad;
 use iced_core::widget::{Tree, tree};
@@ -27,8 +27,11 @@ use iced_core::{
 
 use iced_widget::slider::HandleShape;
 use iced_widget::space::{horizontal, vertical};
-use iced_widget::{Row, canvas, column, row, scrollable};
+use iced_widget::{Row, canvas, column, row};
 use palette::{FromColor, RgbHue};
+
+mod checkerboard;
+pub use checkerboard::Checkerboard;
 
 use super::divider::horizontal;
 use super::icon::{self, from_name};
@@ -40,9 +43,55 @@ pub use ColorPickerModel as Model;
 
 const MAX_RECENT: usize = 20;
 
+/// How many swatches fit in one row of `width`.
+fn swatches_per_row(width: f32) -> usize {
+    let spacing = THEME.lock().unwrap().cosmic().spacing;
+    let (swatch, gap) = (f32::from(spacing.space_s), f32::from(spacing.space_xxs));
+    ((width + gap) / (swatch + gap)) as usize
+}
+
+mod private {
+    pub trait Sealed {}
+    impl Sealed for palette::Hsv {}
+    impl Sealed for palette::Hsva {}
+}
+
+/// The color a picker works in, [`palette::Hsv`], the default, for opaque
+/// colors, or [`palette::Hsva`] for colors that carry opacity. It is the color
+/// [`ColorPickerUpdate::ActiveColor`] holds, so an app that turns alpha on
+/// cannot read that color and drop its opacity without the compiler saying so.
+pub trait PickerColor: private::Sealed + Copy + std::fmt::Debug + 'static {
+    #[doc(hidden)]
+    const HAS_ALPHA: bool;
+    #[doc(hidden)]
+    fn join(color: palette::Hsv, alpha: f32) -> Self;
+    #[doc(hidden)]
+    fn split(self) -> (palette::Hsv, f32);
+}
+
+impl PickerColor for palette::Hsv {
+    const HAS_ALPHA: bool = false;
+    fn join(color: palette::Hsv, _alpha: f32) -> Self {
+        color
+    }
+    fn split(self) -> (palette::Hsv, f32) {
+        (self, 1.0)
+    }
+}
+
+impl PickerColor for palette::Hsva {
+    const HAS_ALPHA: bool = true;
+    fn join(color: palette::Hsv, alpha: f32) -> Self {
+        palette::Hsva { color, alpha }
+    }
+    fn split(self) -> (palette::Hsv, f32) {
+        (self.color, self.alpha)
+    }
+}
+
 #[derive(Debug, Clone)]
-pub enum ColorPickerUpdate {
-    ActiveColor(palette::Hsv),
+pub enum ColorPickerUpdate<C: PickerColor = palette::Hsv> {
+    ActiveColor(C),
     ActionFinished,
     Input(String),
     AppliedColor,
@@ -54,7 +103,7 @@ pub enum ColorPickerUpdate {
 }
 
 #[derive(Setters)]
-pub struct ColorPickerModel {
+pub struct ColorPickerModel<C: PickerColor = palette::Hsv> {
     #[setters(skip)]
     segmented_model: segmented_button::Model<SingleSelect>,
     #[setters(skip)]
@@ -67,7 +116,11 @@ pub struct ColorPickerModel {
     fallback_color: Option<Color>,
     #[setters(skip)]
     recent_colors: Vec<Color>,
+    #[setters(skip)]
+    active_alpha: f32,
     active: bool,
+    #[setters(skip)]
+    mode: std::marker::PhantomData<C>,
     width: Length,
     height: Length,
     #[setters(skip)]
@@ -93,11 +146,13 @@ impl ColorPickerModel {
                 .insert(move |b| b.text(rgb.clone()))
                 .build(),
             active_color: hsv,
-            input_color: color_to_string(hsv, true),
+            input_color: color_to_string(hsv, true, None),
             applied_color: initial,
             fallback_color,
-            recent_colors: Vec::new(), // TODO should all color pickers show the same recent colors?
+            recent_colors: Vec::new(),
+            active_alpha: initial.map_or(1.0, |c| c.a),
             active: false,
+            mode: std::marker::PhantomData,
             width: Length::Fixed(300.0),
             height: Length::Fixed(200.0),
             must_clear_cache: Rc::new(AtomicBool::new(false)),
@@ -105,12 +160,40 @@ impl ColorPickerModel {
         }
     }
 
+    /// Let the picker's colors carry opacity, it shows an opacity slider, the
+    /// hex and rgba input reads and writes alpha, and the applied color keeps
+    /// it. Its updates are `ColorPickerUpdate<palette::Hsva>`, whose
+    /// [`ActiveColor`](ColorPickerUpdate::ActiveColor) holds the opacity with
+    /// the color.
+    #[must_use]
+    pub fn with_alpha(self) -> ColorPickerModel<palette::Hsva> {
+        let input_color =
+            color_to_string(self.active_color, self.is_hex(), Some(self.active_alpha));
+        ColorPickerModel {
+            segmented_model: self.segmented_model,
+            active_color: self.active_color,
+            input_color,
+            applied_color: self.applied_color,
+            fallback_color: self.fallback_color,
+            recent_colors: self.recent_colors,
+            active_alpha: self.active_alpha,
+            active: self.active,
+            mode: std::marker::PhantomData,
+            width: self.width,
+            height: self.height,
+            must_clear_cache: self.must_clear_cache,
+            copied_at: self.copied_at,
+        }
+    }
+}
+
+impl<C: PickerColor> ColorPickerModel<C> {
     /// Get a color picker button that displays the applied color
     ///
     pub fn picker_button<
         'a,
         Message: 'static + std::clone::Clone,
-        T: Fn(ColorPickerUpdate) -> Message,
+        T: Fn(ColorPickerUpdate<C>) -> Message,
     >(
         &self,
         f: T,
@@ -123,33 +206,47 @@ impl ColorPickerModel {
         )
     }
 
+    /// Adds `new_color` as the newest recent color. One already in the row
+    /// keeps its place, so picking a recent color does not shuffle the row
+    /// under the pointer. Compared as 8-bit, since a color comes back from the
+    /// picker's HSV a hair off.
     fn update_recent_colors(&mut self, new_color: Color) {
-        if let Some(pos) = self.recent_colors.iter().position(|c| *c == new_color) {
-            self.recent_colors.remove(pos);
+        let known = self
+            .recent_colors
+            .iter()
+            .any(|c| c.into_rgba8() == new_color.into_rgba8());
+        if !known {
+            self.recent_colors.insert(0, new_color);
+            self.recent_colors.truncate(self.recent_capacity());
         }
-        self.recent_colors.insert(0, new_color);
-        self.recent_colors.truncate(MAX_RECENT);
     }
 
-    pub fn update<Message>(&mut self, update: ColorPickerUpdate) -> Task<Message> {
+    pub fn update<Message>(&mut self, update: ColorPickerUpdate<C>) -> Task<Message> {
         match update {
             ColorPickerUpdate::ActiveColor(c) => {
                 self.must_clear_cache.store(true, Ordering::SeqCst);
-                self.input_color = color_to_string(c, self.is_hex());
-                self.active_color = c;
+                let (color, alpha) = c.split();
+                self.active_color = color;
+                self.active_alpha = alpha.clamp(0.0, 1.0);
+                self.input_color = color_to_string(self.active_color, self.is_hex(), self.alpha());
                 self.copied_at = None;
             }
             ColorPickerUpdate::AppliedColor | ColorPickerUpdate::ActionFinished => {
-                let srgb = palette::Srgb::from_color(self.active_color);
-                if let Some(applied_color) = self.applied_color.take() {
-                    self.update_recent_colors(applied_color);
+                let color = self.get_active_color();
+                if let Some(previous) = self.applied_color.take() {
+                    self.update_recent_colors(previous);
                 }
-                self.applied_color = Some(Color::from(srgb));
-                self.active = false;
+                self.update_recent_colors(color);
+                self.applied_color = Some(color);
+                // A drag only applies the color and the picker stays
+                // open for more picking. Only confirming closes it.
+                if matches!(update, ColorPickerUpdate::AppliedColor) {
+                    self.active = false;
+                }
             }
             ColorPickerUpdate::ActivateSegmented(e) => {
                 self.segmented_model.activate(e);
-                self.input_color = color_to_string(self.active_color, self.is_hex());
+                self.input_color = color_to_string(self.active_color, self.is_hex(), self.alpha());
                 self.copied_at = None;
             }
             ColorPickerUpdate::Copied(t) => {
@@ -163,6 +260,7 @@ impl ColorPickerModel {
                 let initial_srgb = palette::Srgb::from(self.fallback_color.unwrap_or(Color::BLACK));
                 let hsv = palette::Hsv::from_color(initial_srgb);
                 self.active_color = hsv;
+                self.active_alpha = self.fallback_color.map_or(1.0, |c| c.a);
                 self.applied_color = self.fallback_color;
                 self.copied_at = None;
             }
@@ -181,6 +279,9 @@ impl ColorPickerModel {
                 if let Ok(c) = self.input_color.parse::<css_color::Srgb>() {
                     self.active_color =
                         palette::Hsv::from_color(palette::Srgb::new(c.red, c.green, c.blue));
+                    if C::HAS_ALPHA {
+                        self.active_alpha = c.alpha;
+                    }
                 }
             }
             ColorPickerUpdate::ToggleColorPicker => {
@@ -209,14 +310,51 @@ impl ColorPickerModel {
         self.applied_color
     }
 
+    /// Get the recently applied colors, newest first.
+    #[must_use]
+    pub fn recent_colors(&self) -> &[Color] {
+        &self.recent_colors
+    }
+
+    /// Replace the recent colors, newest first, for example with ones an app
+    /// saved. Only as many as fit in one row are kept.
+    pub fn set_recent_colors(&mut self, colors: impl IntoIterator<Item = Color>) {
+        self.recent_colors = colors.into_iter().take(self.recent_capacity()).collect();
+    }
+
+    /// How many recent colors are kept, which is one row of them.
+    fn recent_capacity(&self) -> usize {
+        match self.width {
+            Length::Fixed(width) => swatches_per_row(width),
+            _ => MAX_RECENT,
+        }
+    }
+
+    /// Get the color under the picker's handles, applied or not. It changes
+    /// on every move of a drag, so apps can preview it live.
+    #[must_use]
+    pub fn get_active_color(&self) -> Color {
+        let color = Color::from(palette::Srgb::from_color(self.active_color));
+        Color {
+            a: self.alpha().unwrap_or(1.0),
+            ..color
+        }
+    }
+
+    /// The active opacity, if alpha is enabled.
+    fn alpha(&self) -> Option<f32> {
+        C::HAS_ALPHA.then_some(self.active_alpha)
+    }
+
     #[must_use]
     pub fn builder<Message>(
         &self,
-        on_update: fn(ColorPickerUpdate) -> Message,
-    ) -> ColorPickerBuilder<'_, Message> {
+        on_update: fn(ColorPickerUpdate<C>) -> Message,
+    ) -> ColorPickerBuilder<'_, Message, C> {
         ColorPickerBuilder {
             model: &self.segmented_model,
             active_color: self.active_color,
+            alpha: self.alpha(),
             recent_colors: &self.recent_colors,
             on_update,
             width: self.width,
@@ -226,21 +364,24 @@ impl ColorPickerModel {
             reset_label: None,
             save_label: None,
             cancel_label: None,
+            presets: None,
             copied_at: self.copied_at,
         }
     }
 }
 
 #[derive(Setters, Clone)]
-pub struct ColorPickerBuilder<'a, Message> {
+pub struct ColorPickerBuilder<'a, Message, C: PickerColor = palette::Hsv> {
     #[setters(skip)]
     model: &'a segmented_button::Model<SingleSelect>,
     #[setters(skip)]
     active_color: palette::Hsv,
     #[setters(skip)]
+    alpha: Option<f32>,
+    #[setters(skip)]
     input_color: &'a str,
     #[setters(skip)]
-    on_update: fn(ColorPickerUpdate) -> Message,
+    on_update: fn(ColorPickerUpdate<C>) -> Message,
     #[setters(skip)]
     recent_colors: &'a Vec<Color>,
     #[setters(skip)]
@@ -256,20 +397,32 @@ pub struct ColorPickerBuilder<'a, Message> {
     save_label: Option<Cow<'a, str>>,
     #[setters(strip_option, into)]
     cancel_label: Option<Cow<'a, str>>,
+    /// A label and the colors offered under it
+    #[setters(skip)]
+    presets: Option<(Cow<'a, str>, &'a [Color])>,
 }
 
-impl<'a, Message> ColorPickerBuilder<'a, Message>
+impl<'a, Message, C: PickerColor> ColorPickerBuilder<'a, Message, C>
 where
     Message: Clone + 'static,
 {
+    /// Offers `colors` to pick from under `label`, below the recent colors.
+    /// The section is left out while the list is empty.
+    #[must_use]
+    pub fn presets(mut self, label: impl Into<Cow<'a, str>>, colors: &'a [Color]) -> Self {
+        self.presets = Some((label.into(), colors));
+        self
+    }
+
     #[allow(clippy::too_many_lines)]
     pub fn build<T: Into<Cow<'a, str>> + 'a>(
         mut self,
         recent_colors_label: T,
         copy_to_clipboard_label: T,
         copied_to_clipboard_label: T,
-    ) -> ColorPicker<'a, Message> {
+    ) -> ColorPicker<'a, Message, C> {
         let on_update = self.on_update;
+        let opacity = self.alpha.unwrap_or(1.0);
         let spacing = THEME.lock().unwrap().cosmic().spacing;
 
         let color_slider_style = Rc::new(move |t: &Theme| {
@@ -330,6 +483,61 @@ where
             a
         });
 
+        // Opacity of the active color, from transparent to opaque.
+        let alpha_slider = self.alpha.map(|alpha| {
+            let opaque = Color::from(palette::Srgb::from_color(self.active_color));
+            let style = Rc::new(move |t: &Theme| {
+                let cosmic = t.cosmic();
+                let mut a = slider::Catalog::style(t, &Slider::default(), slider::Status::Active);
+                // The rail is drawn in two parts, each with its own gradient, up
+                // to the handle, and after it. Each covers its share of the fade.
+                let fade = |from: f32, to: f32| {
+                    Background::Gradient(iced::Gradient::Linear(
+                        Linear::new(Radians(90.0))
+                            .add_stop(0.0, Color { a: from, ..opaque })
+                            .add_stop(1.0, Color { a: to, ..opaque }),
+                    ))
+                };
+                a.rail.backgrounds = (fade(0.0, alpha), fade(alpha, 1.0));
+                a.rail.width = ALPHA_RAIL;
+                a.rail.border.radius = (ALPHA_RAIL / 2.0).into();
+                a.handle.background = Background::Color(opaque);
+                a.handle.shape = HandleShape::Circle { radius: 8.0 };
+                a.handle.border_color = cosmic.palette.neutral_10.into();
+                a.handle.border_width = 4.0;
+                a
+            });
+            let slider = slider(0.0..=1.0, alpha, move |v| {
+                on_update(ColorPickerUpdate::ActiveColor(C::join(
+                    self.active_color,
+                    v,
+                )))
+            })
+            .on_release(on_update(ColorPickerUpdate::ActionFinished))
+            .class(Slider::Custom {
+                active: style.clone(),
+                hovered: style.clone(),
+                dragging: style,
+            })
+            .step(0.01_f32)
+            .width(self.width)
+            .handle_height(16)
+            .handle_width(16);
+            let checker = container(
+                canvas(Checkerboard {
+                    cell: ALPHA_RAIL / 2.0,
+                    radius: ALPHA_RAIL / 2.0,
+                    inset: 0.0,
+                    color: None,
+                })
+                .width(Length::Fill)
+                .height(Length::Fixed(ALPHA_RAIL)),
+            )
+            .width(self.width)
+            .padding([(16.0 - ALPHA_RAIL) / 2.0, 8.0]);
+            iced_widget::stack![checker, slider]
+        });
+
         let mut inner = column![
             // segmented buttons
             segmented_control::horizontal(self.model)
@@ -349,7 +557,7 @@ where
                 move |v| {
                     let mut new = self.active_color;
                     new.hue = v.into();
-                    on_update(ColorPickerUpdate::ActiveColor(new))
+                    on_update(ColorPickerUpdate::ActiveColor(C::join(new, opacity)))
                 },
             )
             .on_release(on_update(ColorPickerUpdate::ActionFinished))
@@ -358,11 +566,14 @@ where
                 hovered: color_slider_style.clone(),
                 dragging: color_slider_style,
             })
-            .step(4.0 / 17.0)
-            .shift_step(64.0 / 17.0)
+            .step(4.0 / 17.0_f32)
+            .shift_step(64.0 / 17.0_f32)
             .width(self.width)
             .handle_height(16)
             .handle_width(16),
+        ]
+        .push_maybe(alpha_slider)
+        .push(
             text_input("", self.input_color)
                 .on_input(move |s| on_update(ColorPickerUpdate::Input(s)))
                 .on_paste(move |s| on_update(ColorPickerUpdate::Input(s)))
@@ -371,10 +582,13 @@ where
                 .leading_icon(
                     color_button(
                         None,
-                        Some(Color::from(palette::Srgb::from_color(self.active_color))),
-                        Length::FillPortion(12)
+                        Some(Color {
+                            a: self.alpha.unwrap_or(1.0),
+                            ..Color::from(palette::Srgb::from_color(self.active_color))
+                        }),
+                        Length::FillPortion(12),
                     )
-                    .into()
+                    .into(),
                 )
                 // TODO copy paste input contents
                 .trailing_icon({
@@ -403,7 +617,7 @@ where
                     }
                 })
                 .width(self.width),
-        ]
+        )
         // Should we ensure the side padding is at least half the width of the handle?
         .padding([
             spacing.space_none,
@@ -413,33 +627,49 @@ where
         ])
         .spacing(spacing.space_s);
 
-        if !self.recent_colors.is_empty() {
+        // A row of colors to pick from. As on the color area, pressing sets the
+        // color and releasing finishes.
+        let width = self.width;
+        let swatches = move |colors: &[Color]| {
+            Row::with_children(colors.iter().map(|c| {
+                color_button(
+                    Some(on_update(ColorPickerUpdate::ActionFinished)),
+                    Some(*c),
+                    Length::FillPortion(12),
+                )
+                .on_press_down(on_update(ColorPickerUpdate::ActiveColor(C::join(
+                    palette::Hsv::from_color(palette::Srgb::from(*c)),
+                    c.a,
+                ))))
+                .into()
+            }))
+            .spacing(spacing.space_xxs)
+            .width(width)
+        };
+
+        // One row, with as many of the recent colors as fit in it. Shown even
+        // while empty, so the first applied color does not make the picker grow.
+        let recent_colors = self.recent_colors;
+        let swatch = f32::from(spacing.space_s);
+        inner = inner.push(horizontal::light().width(self.width));
+        inner = inner.push(
+            column![
+                text(recent_colors_label),
+                // TODO get global colors from some cache?
+                crate::widget::responsive(move |size| {
+                    let fit = swatches_per_row(size.width).min(recent_colors.len());
+                    swatches(&recent_colors[..fit]).into()
+                })
+                .width(width)
+                .height(Length::Fixed(swatch))
+            ]
+            .spacing(spacing.space_xxs),
+        );
+
+        if let Some((label, colors)) = self.presets.take().filter(|(_, c)| !c.is_empty()) {
             inner = inner.push(horizontal::light().width(self.width));
-            inner = inner.push(
-                column![text(recent_colors_label), {
-                    // TODO get global colors from some cache?
-                    // TODO how to handle overflow? should this use a grid widget for the list or a horizontal scroll and a limit for the max?
-                    crate::widget::scrollable(
-                        Row::with_children(self.recent_colors.iter().map(|c| {
-                            let initial_srgb = palette::Srgb::from(*c);
-                            let hsv = palette::Hsv::from_color(initial_srgb);
-                            color_button(
-                                Some(on_update(ColorPickerUpdate::ActiveColor(hsv))),
-                                Some(*c),
-                                Length::FillPortion(12),
-                            )
-                            .into()
-                        }))
-                        .padding([0.0, 0.0, f32::from(spacing.space_m), 0.0])
-                        .spacing(spacing.space_xxs),
-                    )
-                    .width(self.width)
-                    .direction(iced_widget::scrollable::Direction::Horizontal(
-                        scrollable::Scrollbar::new().anchor(scrollable::Anchor::End),
-                    ))
-                }]
-                .spacing(spacing.space_xxs),
-            );
+            inner = inner
+                .push(column![text(label), swatches(colors).wrap()].spacing(spacing.space_xxs));
         }
 
         if let Some(reset_to_default) = self.reset_label.take() {
@@ -488,21 +718,24 @@ where
             inner: inner.into(),
             width: self.width,
             active_color: self.active_color,
+            opacity,
             must_clear_cache: self.must_clear_cache,
         }
     }
 }
 
 #[must_use]
-pub struct ColorPicker<'a, Message> {
-    pub(crate) on_update: fn(ColorPickerUpdate) -> Message,
+pub struct ColorPicker<'a, Message, C: PickerColor = palette::Hsv> {
+    pub(crate) on_update: fn(ColorPickerUpdate<C>) -> Message,
     width: Length,
     active_color: palette::Hsv,
+    opacity: f32,
     inner: Element<'a, Message>,
     must_clear_cache: Rc<AtomicBool>,
 }
 
-impl<Message> Widget<Message, crate::Theme, crate::Renderer> for ColorPicker<'_, Message>
+impl<Message, C: PickerColor> Widget<Message, crate::Theme, crate::Renderer>
+    for ColorPicker<'_, Message, C>
 where
     Message: Clone + 'static,
 {
@@ -705,7 +938,10 @@ where
                         );
 
                         let hsv: palette::Hsv = palette::Hsv::new(self.active_color.hue, s, v);
-                        shell.publish((self.on_update)(ColorPickerUpdate::ActiveColor(hsv)));
+                        shell.publish((self.on_update)(ColorPickerUpdate::ActiveColor(C::join(
+                            hsv,
+                            self.opacity,
+                        ))));
                     }
                 }
                 Event::Mouse(
@@ -723,7 +959,7 @@ where
         let column_tree = &mut tree.children[0];
         self.inner.as_widget_mut().update(
             column_tree,
-            &event,
+            event,
             column_layout,
             cursor,
             renderer,
@@ -736,27 +972,39 @@ where
             return;
         }
 
-        match event {
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                let bounds = column_layout.children().nth(1).unwrap().bounds();
-                if let Some(point) = cursor.position_over(bounds) {
-                    let relative_pos = point - bounds.position();
-                    let (s, v) = (
-                        relative_pos.x / bounds.width,
-                        1.0 - relative_pos.y / bounds.height,
-                    );
-                    state.dragging = true;
-                    let hsv: palette::Hsv = palette::Hsv::new(self.active_color.hue, s, v);
-                    shell.publish((self.on_update)(ColorPickerUpdate::ActiveColor(hsv)));
-                    shell.capture_event();
-                }
+        if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = event {
+            let bounds = column_layout.children().nth(1).unwrap().bounds();
+            if let Some(point) = cursor.position_over(bounds) {
+                let relative_pos = point - bounds.position();
+                let (s, v) = (
+                    relative_pos.x / bounds.width,
+                    1.0 - relative_pos.y / bounds.height,
+                );
+                state.dragging = true;
+                let hsv: palette::Hsv = palette::Hsv::new(self.active_color.hue, s, v);
+                shell.publish((self.on_update)(ColorPickerUpdate::ActiveColor(C::join(
+                    hsv,
+                    self.opacity,
+                ))));
+                shell.capture_event();
             }
-            _ => {}
         }
     }
 
     fn size(&self) -> Size<Length> {
         Size::new(self.width, Length::Shrink)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &crate::Renderer,
+        operation: &mut dyn iced_core::widget::Operation,
+    ) {
+        self.inner
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
     }
 
     fn mouse_interaction(
@@ -789,15 +1037,25 @@ impl State {
     }
 }
 
-impl<Message> ColorPicker<'_, Message> where Message: Clone + 'static {}
+impl<Message, C: PickerColor> ColorPicker<'_, Message, C> where Message: Clone + 'static {}
 // TODO convert active color to hex or rgba
-fn color_to_string(c: palette::Hsv, is_hex: bool) -> String {
+/// Thickness of the opacity slider's rail.
+const ALPHA_RAIL: f32 = 8.0;
+
+fn color_to_string(c: palette::Hsv, is_hex: bool, alpha: Option<f32>) -> String {
     let srgb = palette::Srgb::from_color(c);
     let hex = srgb.into_format::<u8>();
-    if is_hex {
-        format!("#{:02X}{:02X}{:02X}", hex.red, hex.green, hex.blue)
-    } else {
-        format!("rgb({}, {}, {})", hex.red, hex.green, hex.blue)
+    match (is_hex, alpha) {
+        (true, None) => format!("#{:02X}{:02X}{:02X}", hex.red, hex.green, hex.blue),
+        (true, Some(a)) => format!(
+            "#{:02X}{:02X}{:02X}{:02X}",
+            hex.red,
+            hex.green,
+            hex.blue,
+            (a * 255.0).round() as u8
+        ),
+        (false, None) => format!("rgb({}, {}, {})", hex.red, hex.green, hex.blue),
+        (false, Some(a)) => format!("rgba({}, {}, {}, {a:.2})", hex.red, hex.green, hex.blue),
     }
 }
 
@@ -810,7 +1068,29 @@ pub fn color_button<'a, Message: Clone + 'static>(
 ) -> crate::widget::Button<'a, Message> {
     let spacing = THEME.lock().unwrap().cosmic().spacing;
 
-    button::custom(if color.is_some() {
+    let radius = THEME.lock().unwrap().cosmic().radius_xs()[0];
+    // A translucent color is drawn by the content over a checkerboard, inside
+    // the border, and the button's own background stays clear.
+    let translucent = color.filter(|c| c.a < 1.0);
+    let background = color.map(|c| {
+        if c.a < 1.0 {
+            Background::Color(Color::TRANSPARENT)
+        } else {
+            Background::from(c)
+        }
+    });
+    button::custom(if let Some(c) = translucent {
+        Element::from(
+            canvas(Checkerboard {
+                cell: 4.0,
+                radius,
+                inset: 1.0,
+                color: Some(c),
+            })
+            .width(Length::Fill)
+            .height(Length::Fixed(f32::from(spacing.space_s))),
+        )
+    } else if color.is_some() {
         Element::from(vertical().height(Length::Fixed(f32::from(spacing.space_s))))
     } else {
         Element::from(column![
@@ -835,6 +1115,7 @@ pub fn color_button<'a, Message: Clone + 'static>(
     })
     .width(Length::Fixed(f32::from(spacing.space_s)))
     .height(Length::Fixed(f32::from(spacing.space_s)))
+    .padding(if translucent.is_some() { 0 } else { 5 })
     .on_press_maybe(on_press)
     .class(crate::theme::Button::Custom {
         active: Box::new(move |focused, theme| {
@@ -848,7 +1129,7 @@ pub fn color_button<'a, Message: Clone + 'static>(
             let standard = theme.active(focused, false, &Button::Standard);
             button::Style {
                 shadow_offset: Vector::default(),
-                background: color.map(Background::from).or(standard.background),
+                background: background.or(standard.background),
                 border_radius: cosmic.radius_xs().into(),
                 border_width: 1.0,
                 border_color: cosmic.palette.neutral_8.into(),
@@ -865,7 +1146,7 @@ pub fn color_button<'a, Message: Clone + 'static>(
             let standard = theme.disabled(&Button::Standard);
             button::Style {
                 shadow_offset: Vector::default(),
-                background: color.map(Background::from).or(standard.background),
+                background: background.or(standard.background),
                 border_radius: cosmic.radius_xs().into(),
                 border_width: 1.0,
                 border_color: cosmic.palette.neutral_8.into(),
@@ -888,7 +1169,7 @@ pub fn color_button<'a, Message: Clone + 'static>(
             let standard = theme.hovered(focused, false, &Button::Standard);
             button::Style {
                 shadow_offset: Vector::default(),
-                background: color.map(Background::from).or(standard.background),
+                background: background.or(standard.background),
                 border_radius: cosmic.radius_xs().into(),
                 border_width: 1.0,
                 border_color: cosmic.palette.neutral_8.into(),
@@ -911,7 +1192,7 @@ pub fn color_button<'a, Message: Clone + 'static>(
             let standard = theme.pressed(focused, false, &Button::Standard);
             button::Style {
                 shadow_offset: Vector::default(),
-                background: color.map(Background::from).or(standard.background),
+                background: background.or(standard.background),
                 border_radius: cosmic.radius_xs().into(),
                 border_width: 1.0,
                 border_color: cosmic.palette.neutral_8.into(),
@@ -925,13 +1206,13 @@ pub fn color_button<'a, Message: Clone + 'static>(
     })
 }
 
-impl<'a, Message> From<ColorPicker<'a, Message>>
+impl<'a, Message, C: PickerColor> From<ColorPicker<'a, Message, C>>
     for iced::Element<'a, Message, crate::Theme, crate::Renderer>
 where
     Message: 'static + Clone,
 {
     fn from(
-        picker: ColorPicker<'a, Message>,
+        picker: ColorPicker<'a, Message, C>,
     ) -> iced::Element<'a, Message, crate::Theme, crate::Renderer> {
         Element::new(picker)
     }
